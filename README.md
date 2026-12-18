@@ -4,7 +4,7 @@ GUI media playback controls for Zan (VideoPlayer and AnimatedImageBox) backed by
 
 ## Local development
 
-Place this checkout at `packages/Zan.Gui.Media` in your Zan project. The package manifest is [zan.pkg](zan.pkg) and the sources are under [src/](src/).
+Place this checkout at `.zan-packages/Zan.Gui.Media` in your Zan project. The package manifest is [zan.pkg](zan.pkg) and the sources are under [src/](src/).
 
 Direct dependencies
 
