@@ -1,0 +1,7 @@
+{
+  "animated_image_defaults": {
+    "arc": true,
+    "out": "tests/conformance/animated_image_defaults.out",
+    "src": "tests/conformance/animated_image_defaults.zan"
+  }
+}

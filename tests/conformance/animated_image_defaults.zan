@@ -1,0 +1,11 @@
+using System;
+using Zan.Gui.Media;
+
+class Program {
+    static void Main() {
+        AnimatedImageBox box = new AnimatedImageBox("", "");
+        Console.WriteLine(box.Fit);
+        Console.WriteLine(box.FrameCount);
+        box.Dispose();
+    }
+}
