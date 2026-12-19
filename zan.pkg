@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "GUI media playback controls for Zan (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
 author = "Zan Team"
 license = "MIT"
-capabilities = ["Clipboard", "File", "Native", "Net", "Process", "Registry"]
+capabilities = ["Clipboard", "File", "Native", "Net"]
 
 [dependencies]
 Zan.Drawing = { version = "^1.0.0", source = "github:joyspinch/zan-drawing#main" }
