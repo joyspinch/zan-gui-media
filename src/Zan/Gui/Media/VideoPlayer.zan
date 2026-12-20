@@ -135,8 +135,11 @@ public class VideoPlayer : Control, IDisposable {
         if (this.disposed || app == null || !app.isRunning) return;
         AppLoopRegistration reg = this.loopRegistration;
         if (reg != null && reg.active && reg.host == app) {
-            if (this.session != null && this.session.OnFrameReady == null && reg.participant is VideoPlayerLifecycle lc0) {
-                this.session.OnFrameReady = lc0.WakeHost;
+            if (this.session != null && this.session.OnFrameReady == null) {
+                VideoPlayerLifecycle lc0 = reg.participant as VideoPlayerLifecycle;
+                if (lc0 != null) {
+                    this.session.OnFrameReady = lc0.WakeHost;
+                }
             }
             return;
         }
