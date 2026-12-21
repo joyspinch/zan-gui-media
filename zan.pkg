@@ -3,7 +3,7 @@ namespace_root = "Zan.Gui.Media"
 version = "1.0.0"
 description = "GUI media playback controls for Zan (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
 author = "Zan Team"
-license = "MIT"
+license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["Clipboard", "File", "Native", "Net"]
 
 [dependencies]
