@@ -46,13 +46,9 @@ public class AnimatedImageBox : Control, IDisposable {
     public AnimatedImageBox(string src) { this.InitAnimBox(src, "contain"); }
     public AnimatedImageBox(string src, string fit) { this.InitAnimBox(src, fit); }
 
-    public int FrameCount {
-        get { return this.anim != null ? this.anim.FrameCount : 0; }
-    }
+    public int FrameCount { get { return this.anim != null ? this.anim.FrameCount : 0; } }
 
-    public int CurrentFrame {
-        get { return this.frameIndex; }
-    }
+    public int CurrentFrame { get { return this.frameIndex; } }
 
     public void Play() {
         if (this.disposed) return;

@@ -55,21 +55,15 @@ public class VideoPlayer : Control, IDisposable {
     public VideoPlayer() { this.InitPlayer(""); }
     public VideoPlayer(string src) { this.InitPlayer(src); }
 
-    public MediaPlaybackSession Session {
-        get { return this.session; }
-    }
+    public MediaPlaybackSession Session { get { return this.session; } }
 
     public PlaybackState State {
         get { return this.session != null ? this.session.State : PlaybackState.Stopped; }
     }
 
-    public long PositionMs {
-        get { return this.session != null ? this.session.PositionMs : 0; }
-    }
+    public long PositionMs { get { return this.session != null ? this.session.PositionMs : 0; } }
 
-    public long DurationMs {
-        get { return this.session != null ? this.session.DurationMs : 0; }
-    }
+    public long DurationMs { get { return this.session != null ? this.session.DurationMs : 0; } }
 
     public void Play() {
         if (this.disposed) return;
