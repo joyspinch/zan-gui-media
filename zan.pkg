@@ -1,7 +1,7 @@
 name = "Zan.Gui.Media"
 namespace_root = "Zan.Gui.Media"
 version = "2.0.0"
-description = "Zan.Gui v2 CustomWidget media playback controls (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
+description = "Zan.Gui CustomWidget media playback controls (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
 author = "Zan Team"
 license = "LicenseRef-Zan-MIT-Custom"
 capabilities = ["File", "Native", "Net"]

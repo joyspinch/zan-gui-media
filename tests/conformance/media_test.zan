@@ -22,7 +22,7 @@ class Program {
             return 1;
         }
         VideoWatermark wm = new VideoWatermark();
-        wm.Text = "Zan v2";
+        wm.Text = "Zan.Gui";
         vp.AddWatermark(wm);
         vp.SetVolume(0.8);
         vp.SetSpeed(1.25);
@@ -34,7 +34,7 @@ class Program {
         vp.Stop();
         vp.Dispose();
 
-        Console.WriteLine("PASS: Zan.Gui.Media v2 headless test (AnimatedImageBox + VideoPlayer, 0 leaks)");
+        Console.WriteLine("PASS: Zan.Gui.Media headless test (AnimatedImageBox + VideoPlayer, 0 leaks)");
         return 0;
     }
 }

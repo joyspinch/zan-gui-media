@@ -5,7 +5,7 @@ using Zan.Gui;
 
 namespace Zan.Gui.Media;
 
-// 多帧动图播放控件（Zan.Gui v2 CustomWidget 实现）：
+// 多帧动图播放控件（Zan.Gui CustomWidget 实现）：
 // 原生支持多帧 GIF，同时兼容 PNG/JPEG/BMP 静态图；零热路径分配，复用单缓冲推进帧序列。
 public class AnimatedImageBox : CustomWidget, IDisposable {
     public string Src = "";

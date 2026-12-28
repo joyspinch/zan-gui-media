@@ -6,7 +6,7 @@ using Zan.Gui;
 
 namespace Zan.Gui.Media;
 
-// 高性能视频播放控件（Zan.Gui v2 CustomWidget 实现）：
+// 高性能视频播放控件（Zan.Gui CustomWidget 实现）：
 // - 后台线程运行 MediaPlaybackSession（音频硬件主时钟 A/V 同步，UI/逻辑双线程零阻塞）；
 // - 复用单个 ImageBuffer + ImageData 承接最新帧并通过 PaintContext.DrawImage 渲染；
 // - 完整保留多路商用实时动态水印（固定/跑马灯/碰壁漂移/定时随机跳位/全屏斜纹平铺/图片 Logo）；
