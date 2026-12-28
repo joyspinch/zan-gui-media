@@ -1,162 +1,143 @@
 using System;
 using System.Collections.Generic;
-using Zan.Drawing.Imaging;
+using Zan.Drawing;
 using Zan.Media;
 using Zan.Gui;
-using Zan.Gui.Backend;
 
 namespace Zan.Gui.Media;
 
-// 高性能视频播放控件：
-// - 后台线程运行 MediaPlaybackSession（音频硬件主时钟 A/V 同步，UI 线程零阻塞）；
-// - 仅在 FrameVersion 递增时将双缓冲最新帧发布到交替 mem: 纹理键并 Blit；
-// - 原生支持多路商用实时动态水印（固定/跑马灯/碰壁漂移/定时随机跳位/全屏斜纹平铺/半透明台标 Logo）；
-// - 内置底部播放/暂停按钮、可拖拽进度条与时间码显示（可通过 ShowControls 关闭）。
-public class VideoPlayer : Control, IDisposable {
-    public override string Kind() { return "VideoPlayer"; }
-    public override Control CreateCloneShell() { return new VideoPlayer(); }
-
-    public Binding<string> Src;
+// 高性能视频播放控件（Zan.Gui v2 CustomWidget 实现）：
+// - 后台线程运行 MediaPlaybackSession（音频硬件主时钟 A/V 同步，UI/逻辑双线程零阻塞）；
+// - 复用单个 ImageBuffer + ImageData 承接最新帧并通过 PaintContext.DrawImage 渲染；
+// - 完整保留多路商用实时动态水印（固定/跑马灯/碰壁漂移/定时随机跳位/全屏斜纹平铺/图片 Logo）；
+// - 内置底部播放/暂停按钮、可拖拽进度条、时间码显示与键盘快捷键（Space / Left / Right）。
+public class VideoPlayer : CustomWidget, IDisposable {
+    public string Src = "";
     public string Fit = "contain";
     public bool AutoPlay = false;
     public bool Loop = false;
     public bool ShowControls = true;
     public bool AsyncOpen = false;
     public int CornerRadius = 0;
-    public VideoWatermark Watermark = null;
+    public int PreferredHeight = 360;
+    public VideoWatermark? Watermark = null;
 
-    private List<VideoWatermark> extraWatermarks = null;
+    private List<VideoWatermark>? extraWatermarks = null;
+    private Dictionary<string, ImageData>? logoCache = null;
     private long watermarkOriginMs = 0;
-    private string resolvedSrc = null;
-    private MediaPlaybackSession session = null;
+    private string? resolvedSrc = null;
+    private MediaPlaybackSession? session = null;
+    private ImageBuffer? frameBuf = null;
+    private ImageData? frameImage = null;
     private long publishedVersion = -1;
-    private int keySlot = 0;
-    private string currentKey = "";
-    private string keyPrefix = "";
-    private ulong streamId = 0UL;
-    private ulong srcEpoch = 1UL;
     private bool scrubbing = false;
     private bool disposed = false;
-    private weak AppLoopRegistration loopRegistration = null;
+    private int lastScale = 100;
 
-    private static int nextPlayerId = 1;
+    public VideoPlayer() {
+        this.InitPlayer("");
+    }
+
+    public VideoPlayer(string src) {
+        this.InitPlayer(src);
+    }
 
     private void InitPlayer(string src) {
-        this.InitControl("video-player");
-        this.styleSurfaceOwned = true;
-        this.Src = src;
-        int id = VideoPlayer.nextPlayerId;
-        VideoPlayer.nextPlayerId = id + 1;
-        this.streamId = (ulong)id;
-        this.keyPrefix = "mem:vp_" + Convert.ToString(id) + "_";
+        this.WantsTick = true;
+        this.WantsHover = true;
+        this.Focusable = true;
+        this.CursorKind = 1; // CursorPointer
+        this.Src = src == null ? "" : src;
         this.session = new MediaPlaybackSession();
     }
 
-    public VideoPlayer() { this.InitPlayer(""); }
-    public VideoPlayer(string src) { this.InitPlayer(src); }
-
-    public MediaPlaybackSession Session { get { return this.session; } }
-
-    public PlaybackState State {
-        get { return this.session != null ? this.session.State : PlaybackState.Stopped; }
+    public MediaPlaybackSession? Session {
+        get { return this.session; }
     }
 
-    public long PositionMs { get { return this.session != null ? this.session.PositionMs : 0; } }
+    public PlaybackState State {
+        get {
+            MediaPlaybackSession? s = this.session;
+            return s != null ? s.State : PlaybackState.Stopped;
+        }
+    }
 
-    public long DurationMs { get { return this.session != null ? this.session.DurationMs : 0; } }
+    public long PositionMs {
+        get {
+            MediaPlaybackSession? s = this.session;
+            return s != null ? s.PositionMs : 0;
+        }
+    }
+
+    public long DurationMs {
+        get {
+            MediaPlaybackSession? s = this.session;
+            return s != null ? s.DurationMs : 0;
+        }
+    }
 
     public void Play() {
-        if (this.disposed) return;
+        if (this.disposed) { return; }
         this.ResolveSource();
-        if (this.session != null) { this.session.Play(); }
-        this.RequestRedraw();
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.Play(); }
     }
 
     public void Pause() {
-        if (this.session != null) { this.session.Pause(); }
-        this.RequestRedraw();
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.Pause(); }
     }
 
     public void TogglePause() {
-        if (this.disposed) return;
+        if (this.disposed) { return; }
         this.ResolveSource();
-        if (this.session != null) { this.session.TogglePause(); }
-        this.RequestRedraw();
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.TogglePause(); }
     }
 
     public void Stop() {
-        if (this.session != null) { this.session.Stop(); }
-        this.RequestRedraw();
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.Stop(); }
     }
 
     public void SeekMs(long targetMs) {
-        if (this.disposed) return;
+        if (this.disposed) { return; }
         this.ResolveSource();
-        if (this.session != null) {
-            this.session.SeekMs(targetMs);
-            this.SyncFrameToKey();
+        MediaPlaybackSession? s = this.session;
+        if (s != null) {
+            s.SeekMs(targetMs);
+            this.SyncFrame();
         }
-        this.RequestRedraw();
     }
 
     public void SetVolume(double vol) {
-        if (this.session != null) { this.session.SetVolume(vol); }
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.SetVolume(vol); }
     }
 
     public void SetSpeed(double speed) {
-        if (this.session != null) { this.session.SetSpeed(speed); }
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.SetSpeed(speed); }
     }
 
-    // 追加一层实时动态水印（支持多路叠加，如全屏斜纹 + 随机跳位 ID + 台标 Logo）。
-    public void AddWatermark(VideoWatermark watermark) {
-        if (watermark == null) return;
-        if (this.extraWatermarks == null) {
-            this.extraWatermarks = new List<VideoWatermark>();
+    public void AddWatermark(VideoWatermark? watermark) {
+        if (watermark == null) { return; }
+        List<VideoWatermark>? list = this.extraWatermarks;
+        if (list == null) {
+            list = new List<VideoWatermark>();
+            this.extraWatermarks = list;
         }
-        this.extraWatermarks.Add(watermark);
-        this.RequestRedraw();
+        list.Add(watermark);
     }
 
     public void ClearWatermarks() {
         this.Watermark = null;
-        if (this.extraWatermarks != null) {
-            this.extraWatermarks.Clear();
-        }
-        this.RequestRedraw();
-    }
-
-    private void EnsureLifecycleHook(App app) {
-        if (this.disposed || app == null || !app.isRunning) return;
-        AppLoopRegistration reg = this.loopRegistration;
-        if (reg != null && reg.active && reg.host == app) {
-            if (this.session != null && this.session.OnFrameReady == null) {
-                VideoPlayerLifecycle lc0 = reg.participant as VideoPlayerLifecycle;
-                if (lc0 != null) {
-                    this.session.OnFrameReady = lc0.WakeHost;
-                }
-            }
-            return;
-        }
-        if (reg != null) { reg.Invalidate(); }
-        VideoPlayerLifecycle lc = new VideoPlayerLifecycle(this, app);
-        this.loopRegistration = app.RegisterLoopParticipant(this, lc);
-        if (this.session != null) {
-            this.session.OnFrameReady = lc.WakeHost;
-        }
-    }
-
-    private void ReleaseTextures() {
-        this.publishedVersion = -1;
-        this.keySlot = 0;
-        if (this.currentKey != "") {
-            Canvas.EvictImage(this.keyPrefix + "0");
-            Canvas.EvictImage(this.keyPrefix + "1");
-            this.currentKey = "";
-        }
+        List<VideoWatermark>? list = this.extraWatermarks;
+        if (list != null) { list.Clear(); }
     }
 
     private static bool IsNetworkSource(string src) {
-        if (src == null || src.Length < 7) { return false; }
+        if (src.Length < 7) { return false; }
         string low = src.ToLower();
         return low.StartsWith("rtsp://") || low.StartsWith("rtsps://")
             || low.StartsWith("http://") || low.StartsWith("https://")
@@ -164,196 +145,81 @@ public class VideoPlayer : Control, IDisposable {
     }
 
     private void ResolveSource() {
-        if (this.disposed) return;
-        string src = this.Src != null ? this.Src.Get() : "";
-        if (src == null) src = "";
-        if (this.resolvedSrc != null && src == this.resolvedSrc) return;
+        if (this.disposed) { return; }
+        string src = this.Src == null ? "" : this.Src;
+        string? prev = this.resolvedSrc;
+        if (prev != null && src == prev) { return; }
         this.resolvedSrc = src;
-        // 保持同一 streamId 原地复用 GPU YUV 纹理槽，用递增 srcEpoch 防跨源帧序碰撞，避免切流浪费显存槽。
-        this.srcEpoch = this.srcEpoch + 1UL;
-        this.ReleaseTextures();
-        if (this.session != null) {
-            this.session.Close();
+        this.publishedVersion = -1;
+        this.frameImage = null;
+        ImageBuffer? oldBuf = this.frameBuf;
+        this.frameBuf = null;
+        if (oldBuf != null) { oldBuf.Dispose(); }
+
+        MediaPlaybackSession? s = this.session;
+        if (s != null) { s.Close(); }
+        if (src == "") { return; }
+        if (s == null) {
+            s = new MediaPlaybackSession();
+            this.session = s;
         }
-        if (src == "") {
-            this.RequestRedraw();
-            return;
-        }
-        if (this.session == null) {
-            this.session = new MediaPlaybackSession();
-        }
-        this.session.Loop = this.Loop;
+        s.Loop = this.Loop;
         if (this.AsyncOpen || VideoPlayer.IsNetworkSource(src)) {
-            this.session.OpenAsync(src, this.AutoPlay);
-            this.RequestRedraw();
+            s.OpenAsync(src, this.AutoPlay);
             return;
         }
-        if (this.session.Open(src)) {
-            this.SyncFrameToKey();
-            if (this.AutoPlay) {
-                this.session.Play();
+        if (s.Open(src)) {
+            this.SyncFrame();
+            if (this.AutoPlay) { s.Play(); }
+        }
+    }
+
+    private bool SyncFrame() {
+        MediaPlaybackSession? s = this.session;
+        if (s == null) { return false; }
+        long ver = s.FrameVersion;
+        if (ver <= 0 || ver == this.publishedVersion) { return false; }
+        int vw = s.VideoWidth;
+        int vh = s.VideoHeight;
+        if (vw <= 0 || vh <= 0) { return false; }
+
+        ImageBuffer? buf = this.frameBuf;
+        if (buf == null || buf.Width != vw || buf.Height != vh) {
+            if (buf != null) { buf.Dispose(); }
+            buf = new ImageBuffer(vw, vh);
+            if (buf.Pixels == (nint)0) {
+                buf.Dispose();
+                this.frameBuf = null;
+                return false;
             }
-        }
-        this.RequestRedraw();
-    }
-
-    private void SyncFrameToKey() {
-        if (this.session == null) return;
-        // 平面 YUV420 / NV12 直通 GPU 着色器路径：零 CPU 转色、零 RGBA 拷贝，无需注册 mem: 键。
-        if (this.session.HasYuvFrame) return;
-        long ver = this.session.FrameVersion;
-        if (ver <= 0 || ver == this.publishedVersion) return;
-        this.keySlot = 1 - this.keySlot;
-        string key = this.keyPrefix + Convert.ToString(this.keySlot);
-        if (this.session.PublishFrameToImageKey(key)) {
-            this.currentKey = key;
-            this.publishedVersion = ver;
-        }
-    }
-
-    private int ControlBarHeight(App app) {
-        return app.Scale(36);
-    }
-
-    private bool IsControlBarVisible(App app) {
-        return this.ShowControls && this.bh >= app.Scale(64);
-    }
-
-    private void ComputeTrackBounds(App app, string timeText, out int trackX, out int trackW, out int timeX) {
-        int pad = app.Scale(10);
-        int fs = Style.FontFallback(app, "small");
-        int btnW = app.Scale(28);
-        int timeW = Canvas.MeasureText(timeText, fs);
-        timeX = this.bx + this.bw - pad - timeW;
-        trackX = this.bx + pad + btnW + pad;
-        trackW = timeX - pad - trackX;
-    }
-
-    private static string FormatTimeMs(long ms) {
-        if (ms < 0) ms = 0;
-        long totalSec = ms / 1000;
-        long min = totalSec / 60;
-        long sec = totalSec % 60;
-        string mStr = Convert.ToString(min);
-        string sStr = Convert.ToString(sec);
-        if (mStr.Length < 2) mStr = "0" + mStr;
-        if (sStr.Length < 2) sStr = "0" + sStr;
-        return mStr + ":" + sStr;
-    }
-
-    public override void OnMeasure(App app) {
-        if (!this.disposed) {
-            this.EnsureLifecycleHook(app);
-            this.ResolveSource();
-        }
-        StyleBox s = this.ResolveStyleAs(app, "video-player", Class, Style.SNormal());
-        int cssW = s.WidthOr(-1);
-        int cssH = s.HeightOr(-1);
-        int dw = cssW > 0 ? cssW : app.Scale(640);
-        int dh = cssH > 0 ? cssH : app.Scale(360);
-        if (cssW > 0 && cssH <= 0 && this.session != null && this.session.VideoWidth > 0 && this.session.VideoHeight > 0) {
-            dh = (int)((long)cssW * (long)this.session.VideoHeight / (long)this.session.VideoWidth);
-        } else if (cssH > 0 && cssW <= 0 && this.session != null && this.session.VideoWidth > 0 && this.session.VideoHeight > 0) {
-            dw = (int)((long)cssH * (long)this.session.VideoWidth / (long)this.session.VideoHeight);
-        }
-        this.prefW = dw;
-        this.prefH = dh;
-    }
-
-    public override void OnPaint(App app) {
-        if (this.disposed) return;
-        this.EnsureLifecycleHook(app);
-        this.ResolveSource();
-        if (this.bw <= 0 || this.bh <= 0) return;
-
-        if (this.session != null) {
-            this.session.Loop = this.Loop;
-            this.SyncFrameToKey();
+            this.frameBuf = buf;
+            this.frameImage = new ImageData(vw, vh, new int[vw * vh]);
         }
 
-        Canvas c = app.canvas;
-        int radiusPx = this.CornerRadius > 0 ? app.Scale(this.CornerRadius) : 0;
-        // 黑色影院底（派生自主题 scrim，保证明暗皮肤下视频对比度一致）
-        int bgCol = ColorMath.WithAlpha(app.theme.scrim, 255);
-        if (radiusPx > 0) {
-            c.FillRoundRect(this.bx, this.by, this.bw, this.bh, radiusPx, bgCol);
-        } else {
-            c.FillRect(this.bx, this.by, this.bw, this.bh, bgCol);
+        if (!s.CopyCurrentFrameTo(buf)) { return false; }
+        ImageData? img = this.frameImage;
+        if (img == null) { return false; }
+        int count = vw * vh;
+        if (count > img.Pixels.Length) { count = img.Pixels.Length; }
+        Span<int> srcPx = new Span<int>(buf.Pixels, count);
+        int[] dstPx = img.Pixels;
+        for (int i = 0; i < count; i = i + 1) {
+            dstPx[i] = srcPx[i];
         }
-
-        int vx = this.bx;
-        int vy = this.by;
-        int vwOut = this.bw;
-        int vhOut = this.bh;
-        if (this.session != null && this.session.VideoWidth > 0 && this.session.VideoHeight > 0
-            && (this.session.HasYuvFrame || this.currentKey != "")) {
-            this.BlitVideo(c, this.session.VideoWidth, this.session.VideoHeight, radiusPx,
-                           out vx, out vy, out vwOut, out vhOut);
-        } else if (this.session != null && this.session.IsConnecting) {
-            int fsConn = Style.FontFallback(app, "small");
-            string msg = "正在连接视频流...";
-            int tw = Canvas.MeasureText(msg, fsConn);
-            int tx = this.bx + (this.bw - tw) / 2;
-            int ty = Canvas.CenterTextY(this.by, this.bh, fsConn);
-            c.DrawText(tx, ty, msg, ColorMath.ScaleAlpha(app.theme.onScrim, 720), fsConn);
-        }
-
-        bool ctrlVisible = this.IsControlBarVisible(app);
-        int wmClipH = vhOut;
-        if (ctrlVisible) {
-            int barTop = this.by + this.bh - this.ControlBarHeight(app);
-            if (vy + wmClipH > barTop) {
-                wmClipH = barTop - vy;
-            }
-        }
-        if (vwOut > 0 && wmClipH > 0) {
-            this.PaintAllWatermarks(app, c, vx, vy, vwOut, wmClipH);
-        }
-
-        if (ctrlVisible) {
-            this.PaintControlBar(app, c);
-        }
-
-        if (this.session != null
-            && (this.session.HasPendingSeek
-                || (this.session.FrameVersion > 0 && this.session.FrameVersion != this.publishedVersion))) {
-            app.RequestAnimationFrameIn(this.bx, this.by, this.bw, this.bh);
-        }
-    }
-
-    internal void PollPlaybackTick(App app) {
-        if (this.disposed || app == null || !this.Visible || this.bw <= 0 || this.bh <= 0 || this.session == null) {
-            return;
-        }
-        bool hasNewFrame = this.session.FrameVersion > 0 && this.session.FrameVersion != this.publishedVersion;
-        if (hasNewFrame || this.session.HasPendingSeek || this.HasPausedDynamicWatermark()) {
-            app.RequestAnimationFrameIn(this.bx, this.by, this.bw, this.bh);
-        }
-    }
-
-    internal int NextPlaybackDeadline(int now) {
-        if (this.disposed || !this.Visible || this.bw <= 0 || this.bh <= 0 || this.session == null) {
-            return -1;
-        }
-        if (this.HasPausedDynamicWatermark()) { return now + 16; }
-        bool active = this.session.State == PlaybackState.Playing
-            || this.session.IsConnecting
-            || this.session.HasPendingSeek
-            || (this.session.FrameVersion > 0 && this.session.FrameVersion != this.publishedVersion);
-        if (!active) { return -1; }
-        // 新帧到达由 MediaPlaybackSession.OnFrameReady 即时 Wake，此处仅作兜底截止时间。
-        return now + 50;
+        this.publishedVersion = ver;
+        return true;
     }
 
     private bool HasPausedDynamicWatermark() {
-        if (this.Watermark != null && this.Watermark.Enabled
-            && this.Watermark.AnimateWhenPaused && this.Watermark.IsDynamic()) {
+        VideoWatermark? wm0 = this.Watermark;
+        if (wm0 != null && wm0.Enabled && wm0.AnimateWhenPaused && wm0.IsDynamic()) {
             return true;
         }
-        if (this.extraWatermarks != null) {
-            for (int i = 0; i < this.extraWatermarks.Count; i = i + 1) {
-                VideoWatermark wm = this.extraWatermarks[i];
-                if (wm != null && wm.Enabled && wm.AnimateWhenPaused && wm.IsDynamic()) {
+        List<VideoWatermark>? list = this.extraWatermarks;
+        if (list != null) {
+            for (int i = 0; i < list.Count; i = i + 1) {
+                VideoWatermark wm = list[i];
+                if (wm.Enabled && wm.AnimateWhenPaused && wm.IsDynamic()) {
                     return true;
                 }
             }
@@ -361,308 +227,353 @@ public class VideoPlayer : Control, IDisposable {
         return false;
     }
 
-    private void PaintAllWatermarks(App app, Canvas c, int vx, int vy, int vw, int vh) {
-        if (this.Watermark == null && (this.extraWatermarks == null || this.extraWatermarks.Count == 0)) {
-            return;
+    public override int MeasureHeight(int maxWidthPx, int scale) {
+        this.lastScale = scale > 0 ? scale : 100;
+        this.ResolveSource();
+        MediaPlaybackSession? s = this.session;
+        if (s != null && s.VideoWidth > 0 && s.VideoHeight > 0 && maxWidthPx > 0) {
+            int h = (int)((long)maxWidthPx * (long)s.VideoHeight / (long)s.VideoWidth);
+            return h > 0 ? h : this.PreferredHeight * this.lastScale / 100;
         }
+        return this.PreferredHeight * this.lastScale / 100;
+    }
+
+    public override bool OnTick(long nowMs, int deltaMs) {
+        if (this.disposed) { return false; }
+        this.ResolveSource();
+        MediaPlaybackSession? s = this.session;
+        if (s == null) { return false; }
+        s.Loop = this.Loop;
+        bool updated = this.SyncFrame();
+        if (updated || s.HasPendingSeek || s.IsConnecting || this.HasPausedDynamicWatermark()) {
+            return true;
+        }
+        return s.State == PlaybackState.Playing;
+    }
+
+    private int ScalePx(int v, int scale) {
+        return v * scale / 100;
+    }
+
+    private static int WithAlpha(int rgb, int alpha) {
+        if (alpha < 0) { alpha = 0; }
+        if (alpha > 255) { alpha = 255; }
+        return (alpha << 24) | (rgb & 0x00FFFFFF);
+    }
+
+    private static string FormatTimeMs(long ms) {
+        if (ms < 0) { ms = 0; }
+        long totalSec = ms / 1000;
+        long min = totalSec / 60;
+        long sec = totalSec % 60;
+        string mStr = Convert.ToString(min);
+        string sStr = Convert.ToString(sec);
+        if (mStr.Length < 2) { mStr = "0" + mStr; }
+        if (sStr.Length < 2) { sStr = "0" + sStr; }
+        return mStr + ":" + sStr;
+    }
+
+    private int ControlBarHeight(int scale) {
+        return this.ScalePx(36, scale);
+    }
+
+    private bool IsControlBarVisible(int h, int scale) {
+        return this.ShowControls && h >= this.ScalePx(64, scale);
+    }
+
+    private void ComputeTrackBounds(PaintContext? ctx, int x, int w, int scale, string timeText, out int trackX, out int trackW, out int timeX) {
+        int pad = this.ScalePx(10, scale);
+        int fs = this.ScalePx(12, scale);
+        int btnW = this.ScalePx(28, scale);
+        int timeW = ctx != null ? ctx.MeasureText(timeText, fs, false) : (timeText.Length * fs * 6 / 10);
+        timeX = x + w - pad - timeW;
+        trackX = x + pad + btnW + pad;
+        trackW = timeX - pad - trackX;
+    }
+
+    public override void Paint(PaintContext ctx, Theme theme, int x, int y, int w, int h, int scale) {
+        if (this.disposed || w <= 0 || h <= 0) { return; }
+        this.lastScale = scale > 0 ? scale : 100;
+        this.ResolveSource();
+        this.SyncFrame();
+
+        int radiusPx = this.CornerRadius > 0 ? this.ScalePx(this.CornerRadius, scale) : 0;
+        int bgCol = unchecked((int)0xFF0A0D14U);
+        if (radiusPx > 0) {
+            ctx.FillRoundRect(x, y, w, h, radiusPx, bgCol);
+        } else {
+            ctx.FillRect(x, y, w, h, bgCol);
+        }
+
+        int vx = x;
+        int vy = y;
+        int vwOut = w;
+        int vhOut = h;
+        ImageData? img = this.frameImage;
+        MediaPlaybackSession? s = this.session;
+        if (img != null && img.Width > 0 && img.Height > 0) {
+            this.DrawFittedVideo(ctx, img, x, y, w, h, out vx, out vy, out vwOut, out vhOut);
+        } else if (s != null && s.IsConnecting) {
+            int fsConn = this.ScalePx(13, scale);
+            ctx.DrawText(x, y, w, h, "正在连接视频流...", unchecked((int)0xB8FFFFFFU), fsConn, false, true);
+        }
+
+        bool ctrlVisible = this.IsControlBarVisible(h, scale);
+        int wmClipH = vhOut;
+        if (ctrlVisible) {
+            int barTop = y + h - this.ControlBarHeight(scale);
+            if (vy + wmClipH > barTop) { wmClipH = barTop - vy; }
+        }
+        if (vwOut > 0 && wmClipH > 0) {
+            this.PaintAllWatermarks(ctx, vx, vy, vwOut, wmClipH, scale);
+        }
+
+        if (ctrlVisible) {
+            this.PaintControlBar(ctx, theme, x, y, w, h, scale);
+        }
+    }
+
+    private void DrawFittedVideo(PaintContext ctx, ImageData img, int x, int y, int w, int h, out int vx, out int vy, out int vwOut, out int vhOut) {
+        ctx.SetClip(x, y, w, h);
+        int dx = x;
+        int dy = y;
+        int dw = w;
+        int dh = h;
+        if (this.Fit == "fill") {
+            vx = x; vy = y; vwOut = w; vhOut = h;
+        } else {
+            long lhs = (long)w * (long)img.Height;
+            long rhs = (long)h * (long)img.Width;
+            bool cover = this.Fit == "cover";
+            if ((cover && lhs < rhs) || (!cover && lhs > rhs)) {
+                dw = (int)((long)h * (long)img.Width / (long)img.Height);
+            } else {
+                dh = (int)((long)w * (long)img.Height / (long)img.Width);
+            }
+            dx = x + (w - dw) / 2;
+            dy = y + (h - dh) / 2;
+            vx = dx < x ? x : dx;
+            vy = dy < y ? y : dy;
+            int rx = (dx + dw) > (x + w) ? (x + w) : (dx + dw);
+            int ry = (dy + dh) > (y + h) ? (y + h) : (dy + dh);
+            vwOut = rx - vx;
+            vhOut = ry - vy;
+        }
+        ctx.DrawImage(dx, dy, dw, dh, img);
+        ctx.ResetClip();
+    }
+
+    private ImageData? LoadLogoCached(string path) {
+        Dictionary<string, ImageData>? cache = this.logoCache;
+        if (cache == null) {
+            cache = new Dictionary<string, ImageData>();
+            this.logoCache = cache;
+        }
+        if (cache.ContainsKey(path)) {
+            return cache[path];
+        }
+        ImageData? loaded = ImageData.FromFile(path);
+        if (loaded != null) {
+            cache[path] = loaded;
+        }
+        return loaded;
+    }
+
+    private void PaintAllWatermarks(PaintContext ctx, int vx, int vy, int vw, int vh, int scale) {
+        VideoWatermark? wm0 = this.Watermark;
+        List<VideoWatermark>? list = this.extraWatermarks;
+        if (wm0 == null && (list == null || list.Count == 0)) { return; }
+
         long nowTick = Environment.TickCount64;
-        if (this.watermarkOriginMs == 0) {
-            this.watermarkOriginMs = nowTick;
-        }
+        if (this.watermarkOriginMs == 0) { this.watermarkOriginMs = nowTick; }
         long wallElapsed = nowTick - this.watermarkOriginMs;
         long posMs = this.PositionMs;
         long durMs = this.DurationMs;
 
-        c.PushClip(vx, vy, vw, vh);
-        if (this.Watermark != null) {
-            this.PaintOneWatermark(app, c, this.Watermark, vx, vy, vw, vh, posMs, durMs, wallElapsed);
+        ctx.SetClip(vx, vy, vw, vh);
+        if (wm0 != null) {
+            this.PaintOneWatermark(ctx, wm0, vx, vy, vw, vh, posMs, durMs, wallElapsed, scale);
         }
-        if (this.extraWatermarks != null) {
-            for (int i = 0; i < this.extraWatermarks.Count; i = i + 1) {
-                VideoWatermark wm = this.extraWatermarks[i];
-                if (wm != null) {
-                    this.PaintOneWatermark(app, c, wm, vx, vy, vw, vh, posMs, durMs, wallElapsed);
-                }
+        if (list != null) {
+            for (int i = 0; i < list.Count; i = i + 1) {
+                this.PaintOneWatermark(ctx, list[i], vx, vy, vw, vh, posMs, durMs, wallElapsed, scale);
             }
         }
-        c.PopClip();
+        ctx.ResetClip();
     }
 
-    private void PaintOneWatermark(App app, Canvas c, VideoWatermark wm,
+    private void PaintOneWatermark(PaintContext ctx, VideoWatermark wm,
                                    int vx, int vy, int vw, int vh,
-                                   long posMs, long durMs, long wallElapsed) {
-        if (!wm.Enabled) return;
+                                   long posMs, long durMs, long wallElapsed, int scale) {
+        if (!wm.Enabled) { return; }
         int alpha = wm.EffectiveAlpha255();
-        if (alpha <= 0) return;
+        if (alpha <= 0) { return; }
 
         long elapsed = wm.AnimateWhenPaused ? wallElapsed : (posMs > 0 ? posMs : wallElapsed);
-        int mx = app.Scale(wm.MarginX);
-        int my = app.Scale(wm.MarginY);
-        int speed = app.Scale(wm.SpeedPxPerSec > 0 ? wm.SpeedPxPerSec : 70);
+        int mx = this.ScalePx(wm.MarginX, scale);
+        int my = this.ScalePx(wm.MarginY, scale);
+        int speed = this.ScalePx(wm.SpeedPxPerSec > 0 ? wm.SpeedPxPerSec : 70, scale);
 
-        // 1. 半透明图片 Logo 水印
         if (wm.ImagePath != null && wm.ImagePath != "") {
-            int iw = wm.ImageWidth > 0 ? app.Scale(wm.ImageWidth) : ImageCodec.Width(wm.ImagePath);
-            int ih = wm.ImageHeight > 0 ? app.Scale(wm.ImageHeight) : ImageCodec.Height(wm.ImagePath);
-            if (iw > 0 && ih > 0) {
+            ImageData? logo = this.LoadLogoCached(wm.ImagePath);
+            if (logo != null && logo.Width > 0 && logo.Height > 0) {
+                int iw = wm.ImageWidth > 0 ? this.ScalePx(wm.ImageWidth, scale) : logo.Width;
+                int ih = wm.ImageHeight > 0 ? this.ScalePx(wm.ImageHeight, scale) : logo.Height;
                 int lx; int ly;
                 wm.ComputePosition(vx, vy, vw, vh, iw, ih, elapsed, mx, my, speed, out lx, out ly);
-                int opPm = wm.EffectiveOpacityPm();
-                if (opPm >= 1000) {
-                    c.BlitImage(wm.ImagePath, lx, ly, iw, ih, 0, 0, 0, 0);
-                } else if (c.PushLayerOpacity(lx, ly, iw, ih, opPm)) {
-                    c.BlitImage(wm.ImagePath, 0, 0, iw, ih, 0, 0, 0, 0);
-                    c.PopLayer();
-                }
+                ctx.DrawImage(lx, ly, iw, ih, logo);
             }
         }
 
-        // 2. 实时文字水印
         string text = wm.ResolveText(posMs, durMs);
-        if (text == null || text == "") return;
+        if (text == null || text == "") { return; }
 
-        int fs = app.Scale(wm.FontSize > 6 ? wm.FontSize : 16);
-        int fg = ColorMath.WithAlpha(wm.Color, alpha);
+        int fs = this.ScalePx(wm.FontSize > 6 ? wm.FontSize : 16, scale);
+        int fg = VideoPlayer.WithAlpha(wm.Color, alpha);
         int shAlpha = (alpha * 7) / 10;
-        if (shAlpha < 1 && alpha > 0) shAlpha = 1;
-        int shadow = shAlpha << 24; // 黑色半透明投影
+        if (shAlpha < 1 && alpha > 0) { shAlpha = 1; }
+        int shadow = shAlpha << 24;
+        int itemW = ctx.MeasureText(text, fs, wm.Bold);
+        int itemH = fs + this.ScalePx(4, scale);
 
         if (wm.Mode == VideoWatermarkMode.Tiled) {
-            int tw = Canvas.MeasureText(text, fs);
-            int gapX = app.Scale(wm.TileGapX > 40 ? wm.TileGapX : 180);
-            int gapY = app.Scale(wm.TileGapY > 40 ? wm.TileGapY : 120);
-            int stepX = tw + gapX;
-            if (stepX < app.Scale(80)) stepX = app.Scale(80);
+            int gapX = this.ScalePx(wm.TileGapX > 40 ? wm.TileGapX : 180, scale);
+            int gapY = this.ScalePx(wm.TileGapY > 40 ? wm.TileGapY : 120, scale);
+            int stepX = itemW + gapX;
+            if (stepX < this.ScalePx(80, scale)) { stepX = this.ScalePx(80, scale); }
             int rowIdx = 0;
             for (int py = vy - gapY; py < vy + vh + gapY; py = py + gapY) {
                 int xOff = ((rowIdx & 1) == 1) ? (stepX / 2) : 0;
                 for (int px = vx - stepX + xOff; px < vx + vw + stepX; px = px + stepX) {
                     if (wm.EnableShadow) {
-                        c.DrawTextRot(px + 1, py + 1, text, shadow, fs, wm.AngleDegrees);
+                        ctx.DrawText(px + 1, py + 1, itemW + 8, itemH, text, shadow, fs, wm.Bold, false);
                     }
-                    c.DrawTextRot(px, py, text, fg, fs, wm.AngleDegrees);
+                    ctx.DrawText(px, py, itemW + 8, itemH, text, fg, fs, wm.Bold, false);
                 }
                 rowIdx = rowIdx + 1;
             }
             return;
         }
 
-        int itemW = Canvas.MeasureText(text, fs);
-        int itemH = fs + app.Scale(4);
         int tx; int ty;
         wm.ComputePosition(vx, vy, vw, vh, itemW, itemH, elapsed, mx, my, speed, out tx, out ty);
         if (wm.EnableShadow) {
-            if (wm.Bold) { c.DrawTextBold(tx + 1, ty + 1, text, shadow, fs); }
-            else { c.DrawText(tx + 1, ty + 1, text, shadow, fs); }
+            ctx.DrawText(tx + 1, ty + 1, itemW + 8, itemH, text, shadow, fs, wm.Bold, false);
         }
-        if (wm.Bold) { c.DrawTextBold(tx, ty, text, fg, fs); }
-        else { c.DrawText(tx, ty, text, fg, fs); }
+        ctx.DrawText(tx, ty, itemW + 8, itemH, text, fg, fs, wm.Bold, false);
     }
 
-    private void BlitVideo(Canvas c, int vw, int vh, int radiusPx, out int vx, out int vy, out int vwOut, out int vhOut) {
-        c.PushClip(this.bx, this.by, this.bw, this.bh);
-        int dx = this.bx;
-        int dy = this.by;
-        int dw = this.bw;
-        int dh = this.bh;
-        if (this.Fit == "fill") {
-            vx = this.bx; vy = this.by; vwOut = this.bw; vhOut = this.bh;
-        } else {
-            long lhs = (long)this.bw * (long)vh;
-            long rhs = (long)this.bh * (long)vw;
-            bool cover = this.Fit == "cover";
-            if ((cover && lhs < rhs) || (!cover && lhs > rhs)) {
-                dw = (int)((long)this.bh * (long)vw / (long)vh);
-            } else {
-                dh = (int)((long)this.bw * (long)vh / (long)vw);
-            }
-            dx = this.bx + (this.bw - dw) / 2;
-            dy = this.by + (this.bh - dh) / 2;
-            vx = dx < this.bx ? this.bx : dx;
-            vy = dy < this.by ? this.by : dy;
-            int rx = (dx + dw) > (this.bx + this.bw) ? (this.bx + this.bw) : (dx + dw);
-            int ry = (dy + dh) > (this.by + this.bh) ? (this.by + this.bh) : (dy + dh);
-            vwOut = rx - vx;
-            vhOut = ry - vy;
-        }
+    private void PaintControlBar(PaintContext ctx, Theme theme, int x, int y, int w, int h, int scale) {
+        int barH = this.ControlBarHeight(scale);
+        int barY = y + h - barH;
+        ctx.FillRect(x, barY, w, barH, unchecked((int)0xB8000000U));
 
-        if (this.session != null && this.session.HasYuvFrame) {
-            long blittedVer = 0;
-            ulong epochPrefix = this.srcEpoch << 40;
-            bool ok = this.session.WithFrontYuvFrame((YuvFrameBuffer yuv, long ver) => {
-                ulong gpuSerial = epochPrefix | ((ulong)ver & 0xFFFFFFFFFFUL);
-                bool drew;
-                if (yuv.Format == YuvFrameBuffer.FormatNv12) {
-                    drew = c.BlitNv12Rounded(
-                        yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride,
-                        yuv.Width, yuv.Height, yuv.ColorSpace,
-                        this.streamId, gpuSerial,
-                        dx, dy, dw, dh, 0, 0, 0, 0, radiusPx
-                    );
-                } else {
-                    drew = c.BlitYuv420Rounded(
-                        yuv.YPtr, yuv.YStride, yuv.UPtr, yuv.UStride, yuv.VPtr, yuv.VStride,
-                        yuv.Width, yuv.Height, yuv.ColorSpace,
-                        this.streamId, gpuSerial,
-                        dx, dy, dw, dh, 0, 0, 0, 0, radiusPx
-                    );
-                }
-                if (drew) { blittedVer = ver; }
-            });
-            if (ok && blittedVer > 0) {
-                this.publishedVersion = blittedVer;
-            }
-        } else if (this.currentKey != "") {
-            c.BlitImage(this.currentKey, dx, dy, dw, dh, 0, 0, 0, 0);
-        }
-        c.PopClip();
-    }
-
-    private void PaintControlBar(App app, Canvas c) {
-        int barH = this.ControlBarHeight(app);
-        int barY = this.by + this.bh - barH;
-        c.FillRect(this.bx, barY, this.bw, barH, ColorMath.WithAlpha(app.theme.scrim, 184));
-
-        int pad = app.Scale(10);
-        int fs = Style.FontFallback(app, "small");
-        int ty = Canvas.CenterTextY(barY, barH, fs);
-
-        bool playing = this.session != null && this.session.State == PlaybackState.Playing;
-        string btnText = playing ? "II" : ">";
-        c.DrawText(this.bx + pad + app.Scale(6), ty, btnText, app.theme.onScrim, fs);
+        int pad = this.ScalePx(10, scale);
+        int fs = this.ScalePx(12, scale);
+        int btnW = this.ScalePx(28, scale);
+        MediaPlaybackSession? s = this.session;
+        bool isPlaying = s != null && s.State == PlaybackState.Playing;
+        string btnText = isPlaying ? "II" : ">";
+        ctx.DrawText(x + pad, barY, btnW, barH, btnText, unchecked((int)0xFFFFFFFFU), fs, true, true);
 
         long pos = this.PositionMs;
         long dur = this.DurationMs;
         string timeText = VideoPlayer.FormatTimeMs(pos) + " / " + VideoPlayer.FormatTimeMs(dur);
-        int trackX;
-        int trackW;
-        int timeX;
-        this.ComputeTrackBounds(app, timeText, out trackX, out trackW, out timeX);
-        c.DrawText(timeX, ty, timeText, ColorMath.ScaleAlpha(app.theme.onScrim, 850), fs);
+        int trackX; int trackW; int timeX;
+        this.ComputeTrackBounds(ctx, x, w, scale, timeText, out trackX, out trackW, out timeX);
+        ctx.DrawText(timeX, barY, x + w - pad - timeX, barH, timeText, unchecked((int)0xD8FFFFFFU), fs, false, false);
 
-        if (trackW > app.Scale(24)) {
-            int trackH = app.Scale(6);
+        if (trackW > this.ScalePx(24, scale)) {
+            int trackH = this.ScalePx(6, scale);
             int trackY = barY + (barH - trackH) / 2;
-            c.FillRect(trackX, trackY, trackW, trackH, app.theme.scrimChipHover);
+            ctx.FillRoundRect(trackX, trackY, trackW, trackH, trackH / 2, unchecked((int)0x48FFFFFFU));
             if (dur > 0) {
                 int fillW = (int)((long)trackW * pos / dur);
-                if (fillW < 0) fillW = 0;
-                if (fillW > trackW) fillW = trackW;
-                c.FillRect(trackX, trackY, fillW, trackH, app.theme.primary);
+                if (fillW < 0) { fillW = 0; }
+                if (fillW > trackW) { fillW = trackW; }
+                if (fillW > 0) {
+                    ctx.FillRoundRect(trackX, trackY, fillW, trackH, trackH / 2, theme.Accent);
+                }
             }
         }
     }
 
-    private void SeekByPointerX(App app, int px) {
-        if (this.session == null || this.session.DurationMs <= 0) return;
+    private void SeekByLocalX(int localX, int widthPx) {
+        MediaPlaybackSession? s = this.session;
+        if (s == null || s.DurationMs <= 0) { return; }
         string timeText = VideoPlayer.FormatTimeMs(this.PositionMs) + " / " + VideoPlayer.FormatTimeMs(this.DurationMs);
-        int trackX;
-        int trackW;
-        int timeX;
-        this.ComputeTrackBounds(app, timeText, out trackX, out trackW, out timeX);
-        if (trackW <= app.Scale(24)) return;
-        int rel = px - trackX;
-        if (rel < 0) rel = 0;
-        if (rel > trackW) rel = trackW;
-        long target = (this.session.DurationMs * (long)rel) / (long)trackW;
-        this.session.SeekMs(target);
-        this.SyncFrameToKey();
+        int trackX; int trackW; int timeX;
+        this.ComputeTrackBounds(null, 0, widthPx, this.lastScale, timeText, out trackX, out trackW, out timeX);
+        if (trackW <= this.ScalePx(24, this.lastScale)) { return; }
+        int rel = localX - trackX;
+        if (rel < 0) { rel = 0; }
+        if (rel > trackW) { rel = trackW; }
+        long target = (s.DurationMs * (long)rel) / (long)trackW;
+        s.SeekMs(target);
+        this.SyncFrame();
     }
 
-    public override int PointerCursor() {
-        return (this.disposed || this.IsDisabled()) ? -1 : 0;
-    }
-
-    public override void OnPointerDown(RoutedEventArgs e) {
-        App app = this.FindApp();
-        if (e.handled || this.disposed || this.IsDisabled() || app == null || app.window.EventButton() != 0) return;
+    public override void OnMouseDown(int localX, int localY, int widthPx, int heightPx, int button, int modifiers) {
+        if (this.disposed || button != 0) { return; }
         this.ResolveSource();
-        int barH = this.ControlBarHeight(app);
-        int barY = this.by + this.bh - barH;
-        if (this.IsControlBarVisible(app) && e.y >= barY) {
-            int pad = app.Scale(10);
-            int btnEnd = this.bx + pad + app.Scale(28) + pad;
+        int barH = this.ControlBarHeight(this.lastScale);
+        int barY = heightPx - barH;
+        if (this.IsControlBarVisible(heightPx, this.lastScale) && localY >= barY) {
+            int pad = this.ScalePx(10, this.lastScale);
+            int btnEnd = pad + this.ScalePx(28, this.lastScale) + pad;
             string timeText = VideoPlayer.FormatTimeMs(this.PositionMs) + " / " + VideoPlayer.FormatTimeMs(this.DurationMs);
-            int trackX;
-            int trackW;
-            int timeX;
-            this.ComputeTrackBounds(app, timeText, out trackX, out trackW, out timeX);
-            if (e.x <= btnEnd) {
+            int trackX; int trackW; int timeX;
+            this.ComputeTrackBounds(null, 0, widthPx, this.lastScale, timeText, out trackX, out trackW, out timeX);
+            if (localX <= btnEnd) {
                 this.TogglePause();
-            } else if (trackW > app.Scale(24) && e.x >= trackX && e.x <= trackX + trackW) {
+            } else if (trackW > this.ScalePx(24, this.lastScale) && localX >= trackX && localX <= trackX + trackW) {
                 this.scrubbing = true;
-                app.CapturePointer(this, true);
-                this.SeekByPointerX(app, e.x);
+                this.SeekByLocalX(localX, widthPx);
             }
         } else {
             this.TogglePause();
         }
-        app.RequestRedraw();
-        e.Handle();
     }
 
-    public override void OnPointerMove(RoutedEventArgs e) {
-        App app = this.FindApp();
-        if (e.handled || !this.scrubbing) return;
-        if (this.disposed || this.IsDisabled()) {
-            this.scrubbing = false;
-            if (app != null && app.GetCapturedPointer() == this) {
-                app.ReleasePointerCapture();
-            }
-            return;
-        }
-        if (app == null || app.GetCapturedPointer() != this) return;
-        this.SeekByPointerX(app, e.x);
-        app.RequestRedraw();
-        e.Handle();
+    public override void OnMouseMove(int localX, int localY, int widthPx, int heightPx, bool dragging, int modifiers) {
+        if (this.disposed || !this.scrubbing || !dragging) { return; }
+        this.SeekByLocalX(localX, widthPx);
     }
 
-    public override void OnPointerUp(RoutedEventArgs e) {
-        App app = this.FindApp();
-        if (!this.scrubbing) return;
+    public override void OnMouseUp(int localX, int localY, int widthPx, int heightPx, int button, int modifiers) {
         this.scrubbing = false;
-        if (app != null && app.GetCapturedPointer() == this) {
-            app.ReleasePointerCapture();
-        }
-        if (this.disposed || this.IsDisabled()) return;
-        e.Handle();
     }
 
-    public override void OnPointerCancel(RoutedEventArgs e) {
-        base.OnPointerCancel(e);
-        this.scrubbing = false;
-        App app = this.FindApp();
-        if (app != null && app.GetCapturedPointer() == this) {
-            app.ReleasePointerCapture();
+    public override void OnKeyDown(int keyCode, int modifiers) {
+        if (this.disposed) { return; }
+        if (keyCode == 32) { // Space
+            this.TogglePause();
+        } else if (keyCode == 37) { // Left
+            this.SeekMs(this.PositionMs - 5000);
+        } else if (keyCode == 39) { // Right
+            this.SeekMs(this.PositionMs + 5000);
         }
-    }
-
-    internal void OnAppStopped() {
-        this.loopRegistration = null;
-        this.Dispose();
     }
 
     public void Dispose() {
-        if (this.disposed) return;
+        if (this.disposed) { return; }
         this.disposed = true;
         this.scrubbing = false;
-        AppLoopRegistration reg = this.loopRegistration;
-        this.loopRegistration = null;
-        if (reg != null) { reg.Invalidate(); }
         this.resolvedSrc = null;
         this.Watermark = null;
-        if (this.extraWatermarks != null) {
-            this.extraWatermarks.Clear();
-            this.extraWatermarks = null;
-        }
-        this.ReleaseTextures();
-        if (this.streamId != 0UL) {
-            Canvas.EvictYuvStream(this.streamId);
-        }
-        if (this.session != null) {
-            this.session.OnFrameReady = null;
-            this.session.Dispose();
-            this.session = null;
+        List<VideoWatermark>? list = this.extraWatermarks;
+        this.extraWatermarks = null;
+        if (list != null) { list.Clear(); }
+        this.logoCache = null;
+        this.frameImage = null;
+        ImageBuffer? buf = this.frameBuf;
+        this.frameBuf = null;
+        if (buf != null) { buf.Dispose(); }
+        MediaPlaybackSession? s = this.session;
+        this.session = null;
+        if (s != null) {
+            s.OnFrameReady = null;
+            s.Dispose();
         }
     }
 }

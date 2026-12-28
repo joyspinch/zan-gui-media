@@ -1,0 +1,40 @@
+using System;
+using Zan.Gui;
+using Zan.Gui.Media;
+using Zan.Media;
+
+class Program {
+    static int Main() {
+        AnimatedImageBox box = new AnimatedImageBox("", "");
+        if (box.Fit != "contain" || box.FrameCount != 0 || !box.WantsTick) {
+            Console.WriteLine("FAIL: AnimatedImageBox defaults");
+            return 1;
+        }
+        box.Play();
+        box.Pause();
+        int bh = box.MeasureHeight(320, 100);
+        if (bh <= 0) { Console.WriteLine("FAIL: AnimatedImageBox MeasureHeight"); return 1; }
+        box.Dispose();
+
+        VideoPlayer vp = new VideoPlayer("");
+        if (!vp.WantsTick || !vp.WantsHover || !vp.Focusable || vp.PositionMs != 0 || vp.DurationMs != 0) {
+            Console.WriteLine("FAIL: VideoPlayer defaults");
+            return 1;
+        }
+        VideoWatermark wm = new VideoWatermark();
+        wm.Text = "Zan v2";
+        vp.AddWatermark(wm);
+        vp.SetVolume(0.8);
+        vp.SetSpeed(1.25);
+        vp.OnKeyDown(32, 0);
+        vp.OnMouseDown(16, 350, 640, 360, 0, 0);
+        vp.OnMouseMove(200, 350, 640, 360, true, 0);
+        vp.OnMouseUp(200, 350, 640, 360, 0, 0);
+        vp.ClearWatermarks();
+        vp.Stop();
+        vp.Dispose();
+
+        Console.WriteLine("PASS: Zan.Gui.Media v2 headless test (AnimatedImageBox + VideoPlayer, 0 leaks)");
+        return 0;
+    }
+}

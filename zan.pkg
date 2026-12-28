@@ -1,12 +1,12 @@
 name = "Zan.Gui.Media"
 namespace_root = "Zan.Gui.Media"
-version = "1.0.0"
-description = "GUI media playback controls for Zan (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
+version = "2.0.0"
+description = "Zan.Gui v2 CustomWidget media playback controls (VideoPlayer and AnimatedImageBox) backed by Zan.Media and Zan.Drawing"
 author = "Zan Team"
 license = "LicenseRef-Zan-MIT-Custom"
-capabilities = ["Clipboard", "File", "Native", "Net"]
+capabilities = ["File", "Native", "Net"]
 
 [dependencies]
 Zan.Drawing = { version = "^1.0.0", source = "github:joyspinch/zan-drawing#main" }
-Zan.Gui = { version = "^1.0.0", source = "github:joyspinch/zan-gui#main" }
+Zan.Gui = { version = "^2.0.0", source = "github:joyspinch/zan-gui#main" }
 Zan.Media = { version = "^1.0.0", source = "github:joyspinch/zan-media#main" }
