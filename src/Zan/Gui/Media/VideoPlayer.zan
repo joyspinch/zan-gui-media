@@ -233,9 +233,9 @@ public class VideoPlayer : CustomWidget, IDisposable {
         MediaPlaybackSession? s = this.session;
         if (s != null && s.VideoWidth > 0 && s.VideoHeight > 0 && maxWidthPx > 0) {
             int h = (int)((long)maxWidthPx * (long)s.VideoHeight / (long)s.VideoWidth);
-            return h > 0 ? h : this.PreferredHeight * this.lastScale / 100;
+            return h > 0 ? h : PixelGrid.Scale(this.PreferredHeight, this.lastScale);
         }
-        return this.PreferredHeight * this.lastScale / 100;
+        return PixelGrid.Scale(this.PreferredHeight, this.lastScale);
     }
 
     public override bool OnTick(long nowMs, int deltaMs) {
@@ -252,7 +252,7 @@ public class VideoPlayer : CustomWidget, IDisposable {
     }
 
     private int ScalePx(int v, int scale) {
-        return v * scale / 100;
+        return PixelGrid.Scale(v, scale);
     }
 
     private static int WithAlpha(int rgb, int alpha) {

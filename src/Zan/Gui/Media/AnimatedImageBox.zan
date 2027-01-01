@@ -125,11 +125,11 @@ public class AnimatedImageBox : CustomWidget, IDisposable {
         if (a != null && a.IsValid && a.Width > 0 && a.Height > 0) {
             if (maxWidthPx > 0) {
                 int h = (int)((long)maxWidthPx * (long)a.Height / (long)a.Width);
-                return h > 0 ? h : 128 * scale / 100;
+                return h > 0 ? h : PixelGrid.Scale(128, scale);
             }
-            return a.Height * scale / 100;
+            return PixelGrid.Scale(a.Height, scale);
         }
-        return this.PreferredHeight * scale / 100;
+        return PixelGrid.Scale(this.PreferredHeight, scale);
     }
 
     public override bool OnTick(long nowMs, int deltaMs) {
